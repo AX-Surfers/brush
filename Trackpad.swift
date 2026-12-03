@@ -61,9 +61,16 @@ struct PadOrder {
 
     mutating func add(_ p: PadPacket, now: Double) -> [PadOp] {
         if p.session != session { (session, expected, waiting) = (p.session, 0, [:]) }
-        guard p.number >= expected, p.number < expected + 500, waiting[p.number] == nil else { return ready(now: now) }
+        // 번호가 많이 건너뛰어도 받는다 — 손쉬운 사용을 허용하기 전에 보낸 묶음은 여기까지 오지 않는다. 빈 번호는 ready가 기다렸다 넘어간다.
+        guard p.number >= expected, waiting.count < 500, waiting[p.number] == nil else { return ready(now: now) }
         waiting[p.number] = (now, p.ops)
         return ready(now: now)
+    }
+
+    /// 기다리던 것을 버린다. 버린 묶음이 다시 와도 실행하지 않는다.
+    mutating func discard() {
+        if let last = waiting.keys.max() { expected = last + 1 }
+        waiting = [:]
     }
 
     mutating func ready(now: Double) -> [PadOp] {
@@ -138,6 +145,7 @@ final class PadDriver {
 
     /// 휴대폰이 사라졌거나 끌 때 — 마우스가 눌린 채 남으면 안 된다
     func releaseAll(now: Double) {
+        order.discard()
         pending = .zero
         for b in held.sorted() { button(up: true, right: b == 1, now: now) }
         stopMomentum()
