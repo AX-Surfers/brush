@@ -39,7 +39,7 @@ jobs:
 
   macos:
     name: Brush.swift — 범용 빌드 + 셀프테스트
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
