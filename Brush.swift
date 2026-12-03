@@ -1749,7 +1749,7 @@ final class HotKeyManager {
 
 // MARK: - 앱
 
-final class BrushApp: NSObject, NSApplicationDelegate {
+final class BrushApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: OverlayWindow!
     private var canvas: CanvasView!
     private var toolbar: Toolbar!
@@ -1760,6 +1760,7 @@ final class BrushApp: NSObject, NSApplicationDelegate {
     private let settings = AppSettings()
     private var hotKeys: HotKeyManager!
     private var preferences: PreferencesController!
+    private let phoneLaser = PhoneLaser()
     private(set) var isOn = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -1803,6 +1804,11 @@ final class BrushApp: NSObject, NSApplicationDelegate {
         preferences.onShortcutsChanged = { [weak self] candidate in self?.applyShortcutSettings(candidate) }
         applyAppearanceSettings()
 
+        phoneLaser.setBrushClickThrough = { [weak self] on in
+            guard let self else { return }
+            if on { self.window.ignoresMouseEvents = true } else { self.canvas.applyClickThrough() }
+        }
+        phoneLaser.brushIsOn = { [weak self] in self?.isOn ?? false }
         setUpStatusItem()
         refreshShortcutPresentation()
         hotKeys = HotKeyManager(shortcuts: settings.shortcuts)
@@ -1810,6 +1816,7 @@ final class BrushApp: NSObject, NSApplicationDelegate {
         InstallEventHandler(GetApplicationEventTarget(), hotKeyCallback, 1, &spec, nil, nil)
         let status = hotKeys.registerInitial()
         if status != noErr { warnHotKeyTaken(status) }
+        if CommandLine.arguments.contains("--laser") { phoneLaser.turnOn() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1839,9 +1846,16 @@ final class BrushApp: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "환경설정…", action: #selector(openPreferences), keyEquivalent: ",").target = self
         menu.addItem(.separator())
+        menu.addItem(phoneLaser.toggleItem)
+        menu.addItem(phoneLaser.reconnectItem)
+        menu.addItem(phoneLaser.allowItem)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.delegate = self
         statusItem.menu = menu
     }
+
+    func menuWillOpen(_ menu: NSMenu) { phoneLaser.refreshMenu() }
 
     @objc private func toggleFromMenu() { toggle() }
     @objc private func clearFromMenu() { cancelToMouseMode() }
@@ -2319,17 +2333,162 @@ func runSelfTest() -> Never {
     check(negativeSanitized.shortcuts[.arrowPointer] == ShortcutAction.defaults[.arrowPointer],
           "음수 단축키 저장값은 변환 중단 없이 기본값으로 복구")
 
+    // MARK: 휴대폰 레이저포인터
+    func msg(_ kind: String, _ x: Double = 0, _ y: Double = 0, from c: String = "phone-one") -> PhoneMessage {
+        PhoneMessage(json: Data(#"{"c":"\#(c)","k":"\#(kind)","x":\#(x),"y":\#(y)}"#.utf8))!
+    }
+    check(PhoneMessage(json: Data("엉뚱한 내용".utf8)) == nil
+          && PhoneMessage(json: Data(#"{"c":"phone-one","k":"delete","x":0,"y":0}"#.utf8)) == nil
+          && PhoneMessage(json: Data(#"{"c":"phone-one","k":"move","x":1e999,"y":0}"#.utf8)) == nil, "모르는 내용은 무시")
+
+    var laser = LaserMotion(size: NSSize(width: 1000, height: 600))
+    check(!laser.isOn && laser.target == NSPoint(x: 500, y: 300), "처음에는 꺼져 있고 자리는 한가운데")
+    laser.apply(msg("move", 0.1, 0.1))
+    check(laser.isOn && laser.target == NSPoint(x: 600, y: 200), "오른쪽 아래로 밀면 점도 오른쪽 아래로")
+    laser.apply(msg("move", 5, -5))
+    check(laser.target == NSPoint(x: 1000, y: 600), "점이 화면 밖으로 안 나감")
+    laser.apply(msg("off"))
+    check(!laser.isOn, "손을 떼면 꺼짐")
+    laser.apply(msg("next"))
+    laser.apply(msg("click"))
+    laser.apply(msg("prev"))
+    check(!laser.isOn, "장표를 넘기거나 클릭해도 점이 켜지지 않음")
+    let main = NSRect(x: 0, y: 0, width: 1512, height: 982), side = NSRect(x: 1512, y: -98, width: 1920, height: 1080)
+    check(clickLocation(dot: NSPoint(x: 100, y: 882), screen: main, primaryTop: 982) == CGPoint(x: 100, y: 100), "클릭 자리: 기본 화면")
+    check(clickLocation(dot: NSPoint(x: 100, y: 980), screen: side, primaryTop: 982) == CGPoint(x: 1612, y: 100), "클릭 자리: 옆에 연결한 화면")
+    check(clickLocation(dot: NSPoint(x: 1512, y: 0), screen: main, primaryTop: 982) == CGPoint(x: 1511, y: 981), "클릭 자리: 구석에서도 화면 안")
+    laser.apply(msg("aim"))
+    laser.aim(x: 0, y: 0)
+    check(laser.isOn && laser.target == NSPoint(x: 500, y: 300), "가리키기는 한가운데에서 시작")
+    laser.aim(x: -0.25, y: -0.1)
+    check(laser.target == NSPoint(x: 250, y: 400), "왼쪽 위를 가리키면 점도 왼쪽 위로")
+
+    let aimed = PhoneMessage(json: Data(#"{"c":"phone-one","k":"aim","x":0,"y":0,"s":[[1000,0.1,0.2],[1017,99,0],[1]]}"#.utf8))
+    check(aimed?.samples == [AimSample(t: 1000, x: 0.1, y: 0.2), AimSample(t: 1017, x: 10, y: 0)], "여러 위치를 한 번에 읽고 이상한 값은 거름")
+
+    // 손을 일정한 속도로 움직이는데 위치가 6개씩 뭉쳐 늦게 오고, 뒤 묶음이 앞 묶음보다 먼저 오기도 하는 와이파이
+    var play = AimPlayback(), arrivals: [(Double, [AimSample])] = []
+    for g in 0..<60 {
+        let group = (0..<6).map { i -> AimSample in let t = Double(g * 6 + i) * 17; return AimSample(t: t, x: t / 1000, y: 0) }
+        arrivals.append((group.last!.t + 5 + (g % 3 == 0 ? 110 : 0), group))
+    }
+    arrivals.sort { $0.0 < $1.0 }
+    var stalls = 0, frames = 0, previous = 0.0
+    for now in stride(from: 0.0, to: 5500, by: 1000 / 60) {
+        while let a = arrivals.first, a.0 <= now { _ = play.add(a.1, now: now); arrivals.removeFirst() }
+        guard let p = play.position(now: now) else { continue }
+        if now > 1500 {
+            frames += 1
+            if p.x - previous < 0.004 || p.x - previous > 0.034 { stalls += 1 }  // 고르면 0.0167씩
+        }
+        previous = p.x
+    }
+    check(frames > 200 && stalls == 0, "와이파이가 들쭉날쭉해도 점은 고르게 움직임 (\(frames)번 중 멈춤·튐 \(stalls)번)")
+    play.end(at: 10_000, now: 10_010)
+    check(!play.add([AimSample(t: 9_990, x: 0, y: 0)], now: 10_100) && play.position(now: 10_100) == nil, "손을 뗀 뒤 늦게 온 위치로 점이 되살아나지 않음")
+    check(play.add([AimSample(t: 10_500, x: 0, y: 0)], now: 10_600), "다시 누르면 다시 나옴")
+    play.end(at: 20_000, now: 20_010)
+    check(play.add([AimSample(t: 500, x: 0, y: 0)], now: 24_000), "시계가 느린 다른 휴대폰으로 바꿔도 나옴")
+
+    func parsed(_ s: String) -> HTTPRequest? { if case let .done(r, _) = HTTPRequest.parse(Data(s.utf8)) { return r } else { return nil } }
+    check(parsed("GET /abc/?c=1 HTTP/1.1\r\nHost: x\r\n\r\n")?.path == "/abc/", "휴대폰 요청 읽기")
+    check(parsed("POST /abc/s HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")?.body == Data("hello".utf8), "휴대폰이 보낸 내용 읽기")
+    check(parsed("POST /abc/s HTTP/1.1\r\nContent-Length: 9\r\n\r\nhello") == nil
+          && parsed("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == nil
+          && parsed("POST / HTTP/1.1\r\nContent-Length: 999999\r\n\r\n") == nil, "덜 왔거나 이상한 요청은 처리 안 함")
+
+    let server = PhoneServer(page: Data("page".utf8))
+    let t = server.gate.token
+    func post(_ path: String, from c: String, _ kind: String = "move") -> String {
+        server.respond(HTTPRequest(method: "POST", path: path, body: Data(#"{"c":"\#(c)","k":"\#(kind)","x":0,"y":0}"#.utf8))).status
+    }
+    check(post("/wrong/s", from: "phone-one").hasPrefix("404"), "주소를 모르면 못 들어옴")
+    check(post("/\(t)/s", from: "phone-two", "ping").hasPrefix("200") && server.gate.owner == nil, "페이지를 열기만 해서는 자리를 차지하지 않음")
+    check(post("/\(t)/s", from: "phone-one").hasPrefix("200"), "처음 화면을 누른 휴대폰이 연결됨")
+    check(post("/\(t)/s", from: "phone-two").hasPrefix("409"), "두 번째 휴대폰은 거절됨")
+    check(post("/\(t)/s", from: "phone-one").hasPrefix("200"), "첫 휴대폰은 계속 쓸 수 있음")
+    server.reset()
+    check(post("/\(t)/s", from: "phone-one").hasPrefix("404") && post("/\(server.gate.token)/s", from: "phone-two").hasPrefix("200"),
+          "새로 연결하면 예전 주소는 막히고 새 휴대폰이 연결됨")
+    // MARK: 트랙패드
+    final class Recorder: PadOutput {
+        var cursor = CGPoint(x: 500, y: 500)
+        var displays = [CGRect(x: 0, y: 0, width: 1000, height: 800), CGRect(x: 1000, y: 0, width: 600, height: 400)]
+        var mouseLog: [(CGEventType, CGPoint, CGMouseButton, Int)] = []
+        var scrollLog: [(Int, Int, Int, Int)] = []
+        var keyLog: [(CGKeyCode, CGEventFlags)] = []
+        func mouse(_ type: CGEventType, at p: CGPoint, button: CGMouseButton, clicks: Int, dx: Int, dy: Int) { cursor = p; mouseLog.append((type, p, button, clicks)) }
+        func scroll(dx: Int, dy: Int, phase: Int, momentum: Int) { scrollLog.append((dx, dy, phase, momentum)) }
+        func key(_ code: CGKeyCode, _ flags: CGEventFlags, toFrontApp: Bool) { keyLog.append((code, flags)) }
+        var types: [CGEventType] { mouseLog.map(\.0) }
+    }
+    var rec = Recorder(), driver = PadDriver(output: rec), seq = 0, clock = 1000.0
+    func fresh() { rec = Recorder(); driver = PadDriver(output: rec); seq = 0; clock += 5000 }
+    func pad(_ ops: PadOp...) { driver.receive(PadPacket(session: "s", number: seq, ops: ops), now: clock); seq += 1; clock += 10 }
+    func ticks(_ n: Int) { for _ in 0..<n { driver.tick(now: clock); clock += 1000 / 120 } }
+
+    check(PadOp(["m", 3, -2]) == .move(dx: 3, dy: -2) && PadOp(["w", "left"]) == .swipe(.left) && PadOp(["d", 0, 1]) == .down(right: false, fresh: true)
+          && PadOp(["k", 36]) == nil && PadOp(["w", "x"]) == nil && PadOp(["m", 1]) == nil && PadOp(["m", "a", 1]) == nil, "정해진 동작만 받아들임")
+    pad(.move(dx: 100, dy: -50)); ticks(40)
+    check(hypot(rec.cursor.x - 600, rec.cursor.y - 450) < 1 && rec.mouseLog.count > 4 && rec.types.allSatisfy { $0 == .mouseMoved }, "밀면 마우스가 나눠서 부드럽게 움직임")
+    fresh(); pad(.move(dx: 40, dy: 0), .click(right: false))
+    check(rec.types.last == .leftMouseUp && rec.mouseLog.last!.1 == CGPoint(x: 540, y: 500), "클릭 전에 남은 거리를 다 움직임")
+    fresh(); pad(.click(right: false)); pad(.click(right: false)); pad(.click(right: false))
+    check(rec.mouseLog.map(\.3) == [1, 1, 2, 2, 3, 3], "이어서 누르면 두 번·세 번 클릭")
+    clock += 1500; pad(.click(right: false))
+    check(rec.mouseLog.last!.3 == 1, "쉬었다 누르면 다시 한 번 클릭")
+    fresh(); pad(.click(right: true))
+    check(rec.types == [.rightMouseDown, .rightMouseUp] && rec.mouseLog[0].2 == .right, "오른쪽 클릭")
+    fresh(); pad(.click(right: false)); pad(.down(right: false, fresh: true), .move(dx: 30, dy: 0)); ticks(30); pad(.up(right: false))
+    check(rec.types.contains(.leftMouseDragged) && !rec.types.contains(.mouseMoved) && rec.types.last == .leftMouseUp && rec.mouseLog[2].3 == 1 && !driver.isHolding, "톡 치고 끌기")
+    fresh(); pad(.move(dx: 9000, dy: 0)); ticks(60)
+    check(rec.cursor.x >= 999 && rec.cursor.x < 1000 && rec.cursor.y == 500, "옆에 화면이 없는 높이에서는 화면 끝에서 멈춤")
+    fresh(); rec.cursor = CGPoint(x: 900, y: 100); pad(.move(dx: 300, dy: 0)); ticks(60)
+    check(abs(rec.cursor.x - 1200) < 1, "옆 화면으로 넘어감")
+    fresh(); pad(.scroll(dx: 0, dy: 10)); pad(.scroll(dx: 0, dy: 10)); pad(.scrollEnd(vx: 0, vy: 1)); ticks(400)
+    check(rec.scrollLog[0].2 == 1 && rec.scrollLog[1].2 == 2 && rec.scrollLog[2].2 == 4 && rec.scrollLog[3].3 == 1 && rec.scrollLog.last!.3 == 3
+          && rec.scrollLog.dropFirst(4).map(\.1).reduce(0, +) > 200 && !driver.isBusy, "스크롤은 손을 떼도 흐르다가 저절로 멈춤")
+    fresh(); pad(.scroll(dx: 0, dy: 10)); pad(.scrollEnd(vx: 0, vy: 2)); ticks(5); pad(.touch)
+    check(rec.scrollLog.last!.3 == 3 && !driver.isBusy, "흐르는 스크롤은 손을 대면 멈춤")
+    fresh(); pad(.zoom(bigger: true), .zoom(bigger: false), .swipe(.up), .lookUp, .middleClick)
+    check(rec.keyLog.map(\.0) == [24, 27, 126, 2] && rec.types == [.otherMouseDown, .otherMouseUp], "확대·축소, 세 손가락 쓸기, 찾아보기, 가운데 클릭")
+    fresh()
+    driver.receive(PadPacket(session: "s", number: 1, ops: [.up(right: false)]), now: clock)
+    check(rec.types.isEmpty, "순서가 뒤바뀐 묶음은 기다림")
+    driver.receive(PadPacket(session: "s", number: 0, ops: [.down(right: false, fresh: false)]), now: clock + 30)
+    check(rec.types == [.leftMouseDown, .leftMouseUp], "앞 묶음이 오면 순서대로 처리")
+    driver.receive(PadPacket(session: "s", number: 0, ops: [.down(right: false, fresh: false)]), now: clock + 40)
+    check(rec.types.count == 2, "같은 묶음을 두 번 처리하지 않음")
+    driver.receive(PadPacket(session: "s", number: 3, ops: [.click(right: true)]), now: clock + 50)
+    driver.tick(now: clock + 200)
+    check(rec.types.count == 2, "빠진 묶음을 잠깐 기다림")
+    driver.tick(now: clock + 400)
+    check(rec.types.count == 4, "끝내 안 오면 다음으로 넘어감")
+    fresh(); pad(.down(right: false, fresh: false)); driver.releaseAll(now: clock)
+    check(rec.types.last == .leftMouseUp && !driver.isHolding, "연결이 끊겨도 마우스가 눌린 채 남지 않음")
+    let padJSON = PhoneMessage(json: Data(#"{"c":"phone-one","k":"pad","x":0,"y":0,"i":"a","q":4,"h":1,"e":[["m",1,2],["zzz"],["c",1]]}"#.utf8))
+    check(padJSON?.pad == PadPacket(session: "a", number: 4, ops: [.move(dx: 1, dy: 2), .click(right: true)]) && padJSON?.holding == true, "트랙패드 신호 읽기")
+
+    check(SelfSignedIdentity.make() != nil, "보안 연결 준비됨")
+    check(qrImage("http://192.168.0.1:47100/\(t)/", side: 240) != nil, "QR 생성")
+    check(Bundle.main.url(forResource: "phone", withExtension: "html") != nil, "휴대폰용 화면이 앱에 들어 있음")
+
     print(failures == 0 ? "\n셀프테스트 통과" : "\n실패 \(failures)건")
     exit(failures == 0 ? 0 : 1)
 }
 
 // MARK: - 진입점
 
-if CommandLine.arguments.contains("--selftest") { runSelfTest() }
+@main
+enum Main {
+    static func main() {
+        if CommandLine.arguments.contains("--selftest") { runSelfTest() }
 
-let app = NSApplication.shared
-let delegate = BrushApp()
-sharedApp = delegate
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+        let app = NSApplication.shared
+        let delegate = BrushApp()
+        sharedApp = delegate
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}

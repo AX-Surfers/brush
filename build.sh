@@ -4,13 +4,14 @@ cd "$(dirname "$0")"
 
 APP=Brush.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp phone.html "$APP/Contents/Resources/"  # 휴대폰 레이저포인터 화면
 
 # 애플 실리콘 / 인텔 둘 다에서 돌게 하나로 합친다 — 받는 사람 기기를 물어볼 수 없으니
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-swiftc -O -target arm64-apple-macos13  Brush.swift -o "$TMP/arm64"
-swiftc -O -target x86_64-apple-macos13 Brush.swift -o "$TMP/x86_64"
+swiftc -O -parse-as-library -target arm64-apple-macos13  Brush.swift Laser.swift Trackpad.swift -o "$TMP/arm64"
+swiftc -O -parse-as-library -target x86_64-apple-macos13 Brush.swift Laser.swift Trackpad.swift -o "$TMP/x86_64"
 lipo -create "$TMP/arm64" "$TMP/x86_64" -output "$APP/Contents/MacOS/Brush"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -29,7 +30,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# 서명이 매번 달라지면 맥이 다른 앱으로 보고 '손쉬운 사용' 허용을 다시 묻는다.
+# .sign-identity 파일에 인증서 번호를 적어 두면 같은 서명을 쓴다 (이 맥에서만 — 저장소에 올리지 않는다).
+# 배포용(--zip)은 인증서의 이름이 들어가지 않게 이름 없는 서명을 쓴다.
+if [ "$1" != "--zip" ] && [ -s .sign-identity ]; then
+  codesign --force --sign "$(cat .sign-identity)" "$APP"
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+fi
 
 "$APP/Contents/MacOS/Brush" --selftest
 
